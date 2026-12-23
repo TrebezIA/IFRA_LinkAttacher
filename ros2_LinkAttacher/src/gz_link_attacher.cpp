@@ -16,6 +16,7 @@
 #include <gz/sim/EntityComponentManager.hh>
 #include <gz/sim/EventManager.hh>
 #include <gz/sim/Util.hh>
+#include <gz/sim/components/DetachableJoint.hh>
 #include <gz/sim/components/Link.hh>
 #include <gz/sim/components/Model.hh>
 #include <gz/sim/components/Name.hh>
@@ -132,8 +133,14 @@ struct GzLinkAttacherPrivate {
         Entity linkEntity{kNullEntity};
         Entity boxEntity{kNullEntity};
         gz::math::Pose3d relativeTransform;
+        Entity joint{kNullEntity};  // physical mode only
     };
     std::vector<Attachment> attachments;
+
+    // Physical mode (<physical>true</physical>): a box is held by a fixed joint, no pose is ever written, and a
+    // free box is left to the physics. An attach to a key of jointParents is made to its value instead.
+    bool physical{false};
+    std::unordered_map<std::string, std::string> jointParents;
 
     ~GzLinkAttacherPrivate()
     {
@@ -153,10 +160,17 @@ GzLinkAttacher::~GzLinkAttacher() = default;
 
 void GzLinkAttacher::Configure(
     const Entity &,
-    const std::shared_ptr<const sdf::Element> &,
+    const std::shared_ptr<const sdf::Element> & _sdf,
     EntityComponentManager &,
     EventManager &)
 {
+    impl_->physical = _sdf->Get<bool>("physical", false).first;
+    for (auto parent = _sdf->FindElement("joint_parent"); parent;
+         parent = parent->GetNextElement("joint_parent"))
+    {
+        impl_->jointParents[parent->Get<std::string>("link")] = parent->Get<std::string>();
+    }
+
     if (!rclcpp::ok()) {
         rclcpp::init(0, nullptr);
     }
@@ -216,7 +230,8 @@ void GzLinkAttacher::Configure(
         [this] { impl_->executor->spin(); });
 
     RCLCPP_INFO(impl_->ros_node->get_logger(),
-                "GzLinkAttacher ready (/ATTACHLINK, /DETACHLINK)");
+                "GzLinkAttacher ready (/ATTACHLINK, /DETACHLINK), %s",
+                impl_->physical ? "physical joints" : "kinematic");
 }
 
 // Process an attach request inside PreUpdate (has ECM access).
@@ -228,6 +243,9 @@ void GzLinkAttacher::processAttach(
         op->promise.set_value({false, "Model not found: " + op->model1});
         return;
     }
+    if (impl_->physical && impl_->jointParents.count(op->link1)) {
+        op->link1 = impl_->jointParents[op->link1];
+    }
     Entity l1 = findLinkUnder(ecm, m1, op->link1);
     if (l1 == kNullEntity) {
         op->promise.set_value({false, "Link not found: " + op->link1});
@@ -236,6 +254,31 @@ void GzLinkAttacher::processAttach(
     Entity m2 = findTopLevelModel(ecm, op->model2);
     if (m2 == kNullEntity) {
         op->promise.set_value({false, "Model not found: " + op->model2});
+        return;
+    }
+
+    if (impl_->physical) {
+        Entity l2 = findLinkUnder(ecm, m2, op->link2);
+        if (l2 == kNullEntity) {
+            op->promise.set_value({false, "Link not found: " + op->link2});
+            return;
+        }
+        for (const auto & existing : impl_->attachments) {
+            // The physics engine refuses a second joint on the same child.
+            if (existing.boxEntity == m2) {
+                op->promise.set_value({false, op->model2 + " is already attached; detach it first"});
+                return;
+            }
+        }
+        GzLinkAttacherPrivate::Attachment held;
+        held.linkEntity = l1;
+        held.boxEntity  = m2;
+        held.joint      = ecm.CreateEntity();
+        ecm.CreateComponent(held.joint, components::DetachableJoint({l1, l2, "fixed"}));
+        impl_->attachments.push_back(held);
+        op->promise.set_value({true,
+            "Attached " + op->model2 + "::" + op->link2 +
+            " to " + op->model1 + "::" + op->link1 + " with a joint"});
         return;
     }
 
@@ -277,6 +320,13 @@ void GzLinkAttacher::processDetach(
     Entity m2 = findTopLevelModel(ecm, op->model2);
     for (auto it = impl_->attachments.begin(); it != impl_->attachments.end(); ++it) {
         if (it->boxEntity == m2 && m2 != kNullEntity) {
+            if (impl_->physical) {
+                ecm.RequestRemoveEntity(it->joint);
+                impl_->attachments.erase(it);
+                op->promise.set_value({true,
+                    "Detached " + op->model2 + "::" + op->link2});
+                return;
+            }
             // Record the final placed pose so the box stays where the arm put it.
             gz::math::Pose3d linkPose = gz::sim::worldPose(it->linkEntity, ecm);
             gz::math::Pose3d finalPose = linkPose * it->relativeTransform;
@@ -298,7 +348,7 @@ void GzLinkAttacher::PreUpdate(
     // On the first simulation step, lock every top-level model whose name
     // starts with "box_" at its current world pose via WorldPoseCmd.
     // This prevents any physics drift regardless of gravity/contact settings.
-    if (!impl_->initialized) {
+    if (!impl_->initialized && !impl_->physical) {
         ecm.Each<components::Model, components::Name, components::ParentEntity>(
             [&](const Entity & e,
                 const components::Model *,
@@ -329,6 +379,8 @@ void GzLinkAttacher::PreUpdate(
             processDetach(ecm, std::move(op));
         }
     }
+
+    if (impl_->physical) { return; }
 
     // Build the set of currently-attached boxes so we can skip them in the
     // static-lock loop (their pose is driven by the attachment loop below).

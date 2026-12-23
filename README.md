@@ -123,6 +123,19 @@ In order for the /ATTACHLINK and /DETACHLINK ROS2 services to be available in si
 <plugin name="gazebo_link_attacher" filename="libgazebo_link_attacher.so"/>
 ```
 
+On this branch (`jazzy`) the plugin is the gz-sim 8 one, and by default it is kinematic: it writes the pose of the attached box every step.
+
+```xml
+<plugin filename="gz_link_attacher_plugin" name="gz::sim::systems::GzLinkAttacher">
+  <!-- Optional: hold boxes with a fixed joint, so they have weight and contact. Default false. -->
+  <physical>true</physical>
+  <!-- Optional, physical mode only: an attach to link "wrist" is a joint to link "cup". -->
+  <joint_parent link="wrist">cup</joint_parent>
+</plugin>
+```
+
+In the physical mode, detach a box before attaching it elsewhere or removing it from the world: a removed box leaves its mass on the holder. `ros2_LinkAttacher/test/test_physical.py` checks the mode against a headless Gazebo; run it by hand.
+
 An example of how the plugin is initialised in a world file can be found in the ros2_SimRealRobotControl GitHub repository [here](https://github.com/IFRA-Cranfield/ros2_SimRealRobotControl/blob/humble/ur3/ros2srrc_ur3_gazebo/worlds/ur3.world).
 
 __EXAMPLE: Pick and place execution__
