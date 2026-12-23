@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `<physical>true</physical>` on the gz-sim plugin, off by default: `/ATTACHLINK`
+  holds the box with a fixed joint, so its weight and its contacts reach the
+  holder, and no free box is locked in place. `<joint_parent link="a">b</joint_parent>`
+  makes an attach to link `a` a joint to link `b`.
 - `ros2_LinkAttacher/include/ros2_linkattacher/gz_link_attacher.hpp`: new
   gz-sim 8 system plugin header (`ISystemConfigure` + `ISystemPreUpdate`).
 - `ros2_LinkAttacher/src/gz_link_attacher.cpp`: gz-sim 8 plugin implementation.
